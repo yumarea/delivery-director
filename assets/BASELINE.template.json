@@ -1,0 +1,68 @@
+{
+  "schema_version": 2,
+  "campaign": "<short-kebab-case-name>",
+  "created_at": "<YYYY-MM-DDTHH:MM:SSZ>",
+  "active_mode": "A",
+  "campaign_status": "ACTIVE",
+  "frozen_b0": {
+    "version": "<tag-or-commit>",
+    "artifact_path": "<path-to-frozen-working-baseline>",
+    "sha256": "<sha256>",
+    "input_path": "<path-to-bound-standard-input>",
+    "input_sha256": "<sha256>"
+  },
+  "worker_base": {
+    "round": "B0",
+    "artifact_path": "<path-to-acknowledged-worker-starting-point>",
+    "sha256": "<sha256>",
+    "acknowledged_dispatch_id": null
+  },
+  "experimental_best": {
+    "round": "B0",
+    "artifact_path": "<path-to-best-verified-experiment-or-combined-candidate>",
+    "sha256": "<sha256>",
+    "source": "frozen_b0"
+  },
+  "releasable_best": null,
+  "in_flight_dispatch": null,
+  "targets": [
+    {
+      "id": "T1",
+      "name": "<primary-business-target>",
+      "status": "ACTIVE",
+      "active_route": "route-1",
+      "mandatory_criteria": [
+        "<e.g. Zero unapproved regression against Bn>",
+        "<e.g. End-to-end Tier 1 check PASS>"
+      ],
+      "tier1_spec": {
+        "sample_scope": "<exact-sample-or-full-scope>",
+        "denominator": "<exact-denominator-count-or-unit>",
+        "acceptable_tolerance": null
+      },
+      "last_business_evidence": {
+        "round": null,
+        "version_sha256": null,
+        "result_status": "NOT_RUN",
+        "result_summary": "Not yet run",
+        "covered_scope": []
+      },
+      "counters": {
+        "rounds_since_business_check": 0,
+        "consecutive_no_gain_rounds": 0,
+        "route_fail_rounds": 0,
+        "inherited_prior_failures": 0,
+        "pending_diagnosis_rounds": 0
+      }
+    }
+  ],
+  "schedules": [],
+  "quarantined_deliveries": [],
+  "safety_limits": {
+    "min_free_disk_gib": 25,
+    "max_rounds_without_business_check": 2,
+    "same_route_fail_limit": 2,
+    "cross_route_no_gain_limit": 3,
+    "plateau_no_gain_rounds": 2
+  }
+}
