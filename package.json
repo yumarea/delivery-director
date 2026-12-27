@@ -1,7 +1,7 @@
 {
   "name": "delivery-director",
-  "version": "0.1.0",
-  "description": "An Agent Skill for directing multi-round work, checking actual outcomes and stopping unproductive retries.",
+  "version": "0.1.1",
+  "description": "An Agent Skill for supervising repeated attempts at a fix, comparing results on the same data and stopping when progress stalls.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -20,5 +20,19 @@
   "publishConfig": {
     "access": "public",
     "registry": "https://registry.npmjs.org/"
-  }
+  },
+  "homepage": "https://github.com/yumarea/delivery-director#readme",
+  "keywords": [
+    "agent-skills",
+    "aicg",
+    "ai-agents",
+    "subagents",
+    "delegation",
+    "agent-orchestration",
+    "iterative-development",
+    "regression-testing",
+    "independent-review",
+    "benchmarking",
+    "quality-assurance"
+  ]
 }

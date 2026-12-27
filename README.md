@@ -1,29 +1,41 @@
 # Delivery Director
 
-An Agent Skill for supervising work over several attempts. It separates the version a worker actually started from, the best experiment, and the version cleared for delivery.
+Use Delivery Director when a fix takes several attempts. Give it a starting build, a repeatable test case and a target. It keeps a scorecard for each round and tracks which version the worker started from, which performed best and which passed review for delivery. The skill works without AICG.
 
-## Install
+## Try it
 
-Clone the repository into your client's skills directory. For a project that discovers skills under `.agents/skills`, run this from the project root.
+> Use $delivery-director to supervise the next export fix. Preserve the current export. Compare the same records before and after each attempt. Stop if the reconciliation target has stalled.
+
+> 用 delivery-director 盯住这次导出修复。每轮用同一批订单核对漏单数和金额差异，保留原版和成绩最好的版本，连续没有改善就停下来。
+
+If an export misses fewer orders but changes the total amount, the scorecard should show both results. The reviewer can then explain why that version needs more work.
+
+## Install with npm
+
+From the project root, use Bash or zsh to install the package and copy it from `node_modules` into the skill directory your client reads. This example uses `.agents/skills` and stops before copying if the skill folder already exists.
+
+```sh
+npm install --save-dev delivery-director &&
+mkdir -p .agents/skills &&
+mkdir .agents/skills/delivery-director &&
+cp -R node_modules/delivery-director/. .agents/skills/delivery-director/ &&
+grep -Fx 'name: delivery-director' .agents/skills/delivery-director/SKILL.md
+```
+
+The last command prints `name: delivery-director` when the entry file is in place. Open a new session in this project and check that your client lists `delivery-director` before trying a prompt.
+
+## Install with Git instead
+
+For a project that discovers skills under `.agents/skills`, run this from the project root.
 
 ```sh
 mkdir -p .agents/skills
 git clone https://github.com/yumarea/delivery-director.git .agents/skills/delivery-director
 ```
 
-For a project using npm, you can also install the skill from the registry.
+## Supervise a round
 
-```sh
-npm install --save-dev delivery-director
-mkdir -p .agents/skills
-cp -R node_modules/delivery-director .agents/skills/delivery-director
-```
-
-Open a new session and check that `delivery-director` is available. The skill uses Markdown and JSON files. The optional Python helper and tests use the standard library.
-
-## Try it
-
-> Use $delivery-director to supervise the next export fix. Preserve the current export. Compare the same records before and after each attempt. Stop if the reconciliation target has stalled.
+The skill uses Markdown and JSON files. The optional Python helper and tests use the standard library.
 
 Choose a worker in the current session, a separate thread, or another tool. Use only the capabilities and permissions available in the host. A user can stop the campaign at any time. The skill does not install a scheduler, grant access to another tool, or publish artifacts.
 
@@ -33,7 +45,7 @@ Keep campaign records in the project's own verification area, outside the instal
 
 ## Verify the reference helper
 
-Run these commands from the repository root.
+Run these commands in the installed `delivery-director` folder or at the root of its Git checkout.
 
 ```sh
 python3 -B -m unittest discover -s tests -v
