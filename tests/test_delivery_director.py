@@ -255,7 +255,9 @@ class DeliveryDirectorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             state = make_baseline(tmp)
+            state["safety_limits"]["max_rounds_without_tier1_gain"] = 4
             state["targets"][0]["last_business_evidence"]["result_status"] = "PASS"
+            state["targets"][0]["last_business_evidence"]["input_sha256"] = state["frozen_b0"]["input_sha256"]
             cand = tmp / "r1.bin"
             cand.write_text("proxy-tweak", encoding="utf-8")
 
@@ -387,8 +389,11 @@ class DeliveryDirectorTests(unittest.TestCase):
             # Positive: tolerance defined + within tolerance + mandatory passed + 2 tail rounds -> STOP_PLATEAU.
             target["mandatory_all_passed"] = True
             self.assertEqual(dg.evaluate_target_decision(state, "T1"), "STOP_PLATEAU")
+            blocked = dg.create_dispatch(state, "D-PLATEAU", "T1", "route-1", dg.sha256_text("plateau"))
+            self.assertEqual(blocked["status"], "BLOCKED_STOP_PLATEAU")
 
             # Integrated release promotion requires mandatory_all_passed + Tier 1 PASS + no regression.
+            target["counters"]["consecutive_no_gain_rounds"] = 0
             rel = tmp / "release.bin"
             rel.write_text("integrated-release", encoding="utf-8")
             v_rel = verified_round(

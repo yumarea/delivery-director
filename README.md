@@ -11,6 +11,14 @@ mkdir -p .agents/skills
 git clone https://github.com/yumarea/delivery-director.git .agents/skills/delivery-director
 ```
 
+For a project using npm, you can also install the skill from the registry.
+
+```sh
+npm install --save-dev delivery-director
+mkdir -p .agents/skills
+cp -R node_modules/delivery-director .agents/skills/delivery-director
+```
+
 Open a new session and check that `delivery-director` is available. The skill uses Markdown and JSON files. The optional Python helper and tests use the standard library.
 
 ## Try it

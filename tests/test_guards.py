@@ -177,3 +177,124 @@ class GuardTests(unittest.TestCase):
                                ("帮我点评一下你来盯另一个工具这种监督方式", "SKIP"),
                                ("颜色你来定", "SKIP"), ("Fix the typo, no regressions", "SKIP")]:
             self.assertEqual(dg.classify_trigger(text)["decision"], expected)
+
+    def test_proxy_only_spinning_triggers_tier1_stall_at_3_and_blocks_dispatch(self):
+        cand = Path(self.state["frozen_b0"]["input_path"]).parent / "proxy.bin"
+        cand.write_text("proxy-only", encoding="utf-8")
+        sha = dg.sha256_file(cand)
+        for idx in range(1, 4):
+            res = verified_round(self.state, "T1", f"R{idx}", str(cand), sha,
+                                 improved_primary=True, regression_detected=False, business_check=None)
+            self.assertEqual(res["campaign_counters"]["rounds_without_tier1_gain"], idx)
+            self.assertEqual(res["next_action"], "STOP_TIER1_STALL" if idx == 3 else "RUN_BUSINESS_CHECK")
+        blocked = dg.create_dispatch(self.state, "D-R4", "T1", "route-1", dg.sha256_text("r4"))
+        self.assertEqual(blocked["status"], "BLOCKED_STOP_TIER1_STALL")
+
+    def test_healthy_tier1_progress_never_false_stops(self):
+        root = Path(self.state["frozen_b0"]["input_path"]).parent
+        for idx in range(1, 6):
+            cand = root / f"good-{idx}.bin"
+            cand.write_text(f"good-{idx}", encoding="utf-8")
+            res = verified_round(
+                self.state, "T1", f"R{idx}", str(cand), dg.sha256_file(cand),
+                improved_primary=True, regression_detected=False,
+                business_check=dict(full_check(), check_level="TARGETED"),
+            )
+            self.assertEqual(res["campaign_counters"]["rounds_without_tier1_gain"], 0)
+            self.assertEqual(res["next_action"], "CONTINUE")
+
+    def test_zero_cost_spinning_unverified_diagnosis_and_cancel_blocked(self):
+        cand = Path(self.state["frozen_b0"]["input_path"]).parent / "spin.bin"
+        cand.write_text("spin", encoding="utf-8")
+        sha = dg.sha256_file(cand)
+
+        r1 = verified_round(self.state, "T1", "R1", str(cand), sha,
+                            improved_primary=True, regression_detected=False,
+                            business_check=dict(full_check(), result_status="NOT_RUN"))
+        self.assertEqual(r1["round_result"], "UNVERIFIED")
+        self.assertEqual(r1["counters"]["consecutive_no_gain_rounds"], 0)
+        self.assertEqual(r1["campaign_counters"]["rounds_without_tier1_gain"], 1)
+
+        r2 = verified_round(self.state, "T1", "R2", str(cand), sha,
+                            improved_primary=False, regression_detected=False, is_diagnosis_only=True)
+        self.assertEqual(r2["round_result"], "DIAGNOSIS")
+        self.assertEqual(r2["campaign_counters"]["rounds_without_tier1_gain"], 2)
+
+        h = dg.sha256_text("d3")
+        self.assertEqual(dg.create_dispatch(self.state, "D3", "T1", "route-1", h)["status"], "DISPATCHED")
+        self.assertEqual(
+            dg.record_ack(self.state, "D3", "ACK3", h, self.state["frozen_b0"]["input_sha256"],
+                          self.state["worker_base"]["artifact_path"], self.state["worker_base"]["sha256"])["ack_status"],
+            "ACCEPTED",
+        )
+        dg.close_or_cancel_dispatch(self.state, reason="CANCELLED")
+        self.assertEqual(self.state["campaign_counters"]["rounds_without_tier1_gain"], 3)
+        self.assertEqual(dg.evaluate_target_decision(self.state, "T1"), "STOP_TIER1_STALL")
+
+    def test_abort_drift_quarantines_late_delivery_and_locks_pointers(self):
+        self.state["schedules"] = [{"id": "s1"}, {"id": "s2"}]
+        h = dg.sha256_text("d-abort")
+        self.assertEqual(dg.create_dispatch(self.state, "D-ABORT", "T1", "route-1", h)["status"], "DISPATCHED")
+        self.assertEqual(
+            dg.record_ack(self.state, "D-ABORT", "ACK-ABORT", h, self.state["frozen_b0"]["input_sha256"],
+                          self.state["worker_base"]["artifact_path"], self.state["worker_base"]["sha256"])["ack_status"],
+            "ACCEPTED",
+        )
+        snap_wb = copy.deepcopy(self.state["worker_base"])
+        snap_eb = copy.deepcopy(self.state["experimental_best"])
+
+        aborted = dg.abort_drift(self.state, "macro_premise_invalid", cancel_fn=lambda sid: sid == "s1")
+        self.assertTrue(aborted["aborted"])
+        self.assertEqual(aborted["cancelled_schedules"], ["s1"])
+        self.assertEqual(aborted["unclosed_schedules"], ["s2"])
+        self.assertEqual(aborted["campaign_counters"]["rounds_without_tier1_gain"], 1)
+        self.assertIsNone(self.state["in_flight_dispatch"])
+        self.assertEqual(self.state["worker_base"], snap_wb)
+        self.assertEqual(self.state["experimental_best"], snap_eb)
+
+        late = dg.record_delivery(self.state, "D-ABORT", "ACK-ABORT", "R1", "late.bin", dg.sha256_text("late"))
+        self.assertEqual(late["delivery_status"], "QUARANTINED_LATE")
+        self.assertEqual(len(self.state["quarantined_deliveries"]), 1)
+
+    def test_scope_lock_and_macro_sanity_spec(self):
+        extra = copy.deepcopy(self.state["targets"][0])
+        extra["id"] = "T2"
+        self.assertEqual(dg.add_target(self.state, extra, user_approved=False)["status"], "BLOCKED_SCOPE_LOCKED")
+        self.assertEqual(dg.add_target(self.state, extra, user_approved=True)["status"], "ADDED")
+
+        # Declared macro_sanity_spec blocks promotion & counter reset when macro_sanity_passed is False.
+        self.state["targets"][0]["tier1_spec"]["macro_sanity_spec"] = {"metric": "total_volume", "max_gap": 0.05}
+        self.state["targets"][0]["tier1_spec"]["acceptable_tolerance"] = 0.02
+        cand = Path(self.state["frozen_b0"]["input_path"]).parent / "macro-fail.bin"
+        cand.write_text("macro-fail", encoding="utf-8")
+        res = verified_round(
+            self.state, "T1", "R1", str(cand), dg.sha256_file(cand),
+            **self.flags,
+            within_tolerance=True,
+            business_check=dict(full_check(), macro_sanity_passed=False),
+        )
+        self.assertEqual(res["round_result"], "FAIL")
+        self.assertNotEqual(res["next_action"], "STOP_GOAL_MET")
+        self.assertNotEqual(res["next_action"], "STOP_PLATEAU")
+        self.assertIsNone(self.state["releasable_best"])
+        self.assertEqual(res["campaign_counters"]["rounds_without_tier1_gain"], 1)
+
+    def test_resume_rehashes_frozen_b0_and_input_when_release_is_none(self):
+        root = Path(self.state["frozen_b0"]["input_path"]).parent
+        bpath = root / "BASELINE.json"
+        bpath.write_text(json.dumps(self.state), encoding="utf-8")
+        self.assertIsNone(self.state["releasable_best"])
+        self.assertFalse(dg.resume_from_disk(bpath, root)["needs_reverification"])
+
+        Path(self.state["frozen_b0"]["input_path"]).write_text("tampered-input", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Reverify input"):
+            dg.resume_from_disk(bpath, root)
+
+    def test_legacy_v2_baseline_backward_compatible(self):
+        legacy = copy.deepcopy(self.state)
+        legacy.pop("scope_locked", None)
+        legacy.pop("campaign_counters", None)
+        legacy["safety_limits"].pop("max_rounds_without_tier1_gain", None)
+        legacy["targets"][0]["tier1_spec"].pop("macro_sanity_spec", None)
+        self.assertEqual(dg.validate_baseline_data(legacy), [])
+        self.assertEqual(dg.evaluate_target_decision(legacy, "T1"), "RUN_BUSINESS_CHECK")

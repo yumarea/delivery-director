@@ -5,8 +5,10 @@
 - **Experimental Best (`experimental_best`)**: `<round / path / sha256 / source>`
 - **Releasable Best (`releasable_best`)**: `None` *(populates only after integrated build passes full Tier 1 + anti-regression)*
 - **Bound Input**: `<input_path / sha256>`
+- **Campaign Tier-1 Stagnation**: `rounds_without_tier1_gain=0 / 3`
+- **Scope Lock**: `scope_locked=true` *(new targets require owner approval; Tier-1 measurement tooling exempt)*
 
-> **Rules:** Never count diagnostic logs, suppressed warnings, test refactors, or reports as Tier 1/Tier 2 gains. `NOT_RUN` means unknown, never measured zero. Never declare `STOP_GOAL_MET` or `STOP_PLATEAU` from Tier 2 proxy metrics alone.
+> **Rules:** Never count diagnostic logs, suppressed warnings, test refactors, or reports as Tier 1/Tier 2 gains. `NOT_RUN` means unknown, never measured zero. Never declare `STOP_GOAL_MET` or `STOP_PLATEAU` from Tier 2 proxy metrics alone. When quantitative aggregates apply and `macro_sanity_spec` is declared, verify it on every Tier 1 check.
 
 ## Tier 1 — Final Business Acceptance (Must Pass to Release)
 

@@ -3,6 +3,7 @@
 - **Dispatch ID**: `<D-Rxx-001>`
 - **Target ID**: `<T1>`
 - **Route ID**: `<route-1>`
+- **Dispatch Purpose**: `<PRIMARY | TIER1_MEASUREMENT>`
 - **Mode**: `<A: Isolated Subagent | B: Worker Thread | C: Cross-Tool>`
 - **Expected Worker Base (`worker_base`)**: `<artifact_path / sha256>`
 - **Bound Input**: `<input_path / sha256>`

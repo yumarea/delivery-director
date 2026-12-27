@@ -15,6 +15,7 @@ VALID_MODES = ("A", "B", "C")
 VALID_CAMPAIGN_STATUSES = ("ACTIVE", "STOPPED_BY_USER")
 VALID_TARGET_STATUSES = (
     "ACTIVE",
+    "PAUSED_TIER1_STALL",
     "PAUSED_STALL",
     "PAUSED_BLOCKED",
     "COMPLETED",
@@ -23,6 +24,8 @@ VALID_TARGET_STATUSES = (
 )
 VALID_BUSINESS_RESULTS = ("NOT_RUN", "PASS", "FAIL")
 VALID_CHECK_LEVELS = ("TARGETED", "FULL_ACCEPTANCE")
+VALID_DISPATCH_PURPOSES = ("PRIMARY", "TIER1_MEASUREMENT")
+DEFAULT_MAX_ROUNDS_WITHOUT_TIER1_GAIN = 3
 ACTIVE_DISPATCH_STATUSES = (
     "DISPATCHED",
     "ACCEPTED",
@@ -51,6 +54,17 @@ def validate_baseline_data(data: Dict[str, Any]) -> List[str]:
         errors.append(f"active_mode must be one of {VALID_MODES}")
     if data.get("campaign_status") not in VALID_CAMPAIGN_STATUSES:
         errors.append(f"campaign_status must be one of {VALID_CAMPAIGN_STATUSES}")
+    if "scope_locked" in data and type(data.get("scope_locked")) is not bool:
+        errors.append("scope_locked must be a boolean")
+
+    campaign_counters = data.get("campaign_counters")
+    if campaign_counters is not None:
+        if not isinstance(campaign_counters, dict):
+            errors.append("campaign_counters must be an object")
+        else:
+            t1_stall = campaign_counters.get("rounds_without_tier1_gain", 0)
+            if type(t1_stall) is not int or t1_stall < 0:
+                errors.append("campaign_counters.rounds_without_tier1_gain must be a non-negative int")
 
     frozen = data.get("frozen_b0")
     if not isinstance(frozen, dict):
@@ -148,6 +162,10 @@ def validate_baseline_data(data: Dict[str, Any]) -> List[str]:
             val = limits.get(lkey)
             if not isinstance(val, int) or val <= 0:
                 errors.append(f"safety_limits.{lkey} must be a positive int")
+        if "max_rounds_without_tier1_gain" in limits:
+            t1_lim = limits.get("max_rounds_without_tier1_gain")
+            if type(t1_lim) is not int or t1_lim <= 0:
+                errors.append("safety_limits.max_rounds_without_tier1_gain must be a positive int")
 
     return errors
 
@@ -158,6 +176,45 @@ def _get_target(state: Dict[str, Any], target_id: str) -> Dict[str, Any]:
         if target.get("id") == target_id:
             return target
     raise KeyError(f"Unknown target_id: {target_id}")
+
+
+def _get_campaign_counters(state: Dict[str, Any]) -> Dict[str, int]:
+    """Return mutable campaign_counters, initializing safe defaults for legacy v2 baselines."""
+    counters = state.setdefault("campaign_counters", {"rounds_without_tier1_gain": 0})
+    counters.setdefault("rounds_without_tier1_gain", 0)
+    return counters
+
+
+def _get_tier1_stall_limit(state: Dict[str, Any]) -> int:
+    """Return campaign Tier-1 stagnation cap, defaulting to 3 for legacy v2 baselines."""
+    return state["safety_limits"].get(
+        "max_rounds_without_tier1_gain",
+        DEFAULT_MAX_ROUNDS_WITHOUT_TIER1_GAIN,
+    )
+
+
+def add_target(
+    state: Dict[str, Any],
+    target_obj: Dict[str, Any],
+    user_approved: bool = False,
+) -> Dict[str, Any]:
+    """Add a new target only when scope is unlocked or explicit owner approval is provided."""
+    if state.get("scope_locked", True) is True and not user_approved:
+        return {"status": "BLOCKED_SCOPE_LOCKED", "added": False}
+    if not isinstance(target_obj, dict) or not target_obj.get("id"):
+        return {"status": "REJECTED_INVALID_TARGET", "added": False}
+    tid = target_obj["id"]
+    if any(t.get("id") == tid for t in state.get("targets", [])):
+        return {"status": "REJECTED_DUPLICATE_TARGET", "added": False}
+
+    probe = copy.deepcopy(state)
+    probe["targets"].append(copy.deepcopy(target_obj))
+    errors = validate_baseline_data(probe)
+    if errors:
+        return {"status": "REJECTED_INVALID_TARGET", "added": False, "errors": errors}
+
+    state["targets"].append(copy.deepcopy(target_obj))
+    return {"status": "ADDED", "added": True, "target_id": tid}
 
 
 def _valid_digest(value: Any) -> bool:
@@ -171,10 +228,14 @@ def create_dispatch(
     route_id: str,
     brief_sha256: str,
     require_repro: bool = False,
+    dispatch_purpose: str = "PRIMARY",
 ) -> Dict[str, Any]:
     """Create a tracked dispatch while blocking stopped campaigns or active collisions."""
     if state.get("campaign_status") == "STOPPED_BY_USER":
         return {"status": "BLOCKED_USER_STOP", "dispatch": None}
+
+    if dispatch_purpose not in VALID_DISPATCH_PURPOSES:
+        return {"status": "REJECTED_INVALID_PURPOSE", "dispatch": None}
 
     if not all(_valid_digest(d) for d in (
         state["frozen_b0"]["sha256"], state["frozen_b0"]["input_sha256"], state["worker_base"]["sha256"]
@@ -195,6 +256,10 @@ def create_dispatch(
         return {"status": "REJECTED_DUPLICATE_DISPATCH", "dispatch": None}
 
     target = _get_target(state, target_id)
+    decision = evaluate_target_decision(state, target_id)
+    if decision.startswith("STOP_"):
+        return {"status": f"BLOCKED_{decision}", "dispatch": None}
+
     if target.get("status") != "ACTIVE":
         return {"status": "BLOCKED_TARGET_NOT_ACTIVE", "dispatch": None}
 
@@ -205,6 +270,7 @@ def create_dispatch(
         "dispatch_id": dispatch_id,
         "target_id": target_id,
         "route_id": route_id,
+        "purpose": dispatch_purpose,
         "brief_sha256": brief_sha256,
         "expected_input_sha256": state["frozen_b0"]["input_sha256"],
         "expected_base_path": state["worker_base"]["artifact_path"],
@@ -272,12 +338,77 @@ def record_ack(
     return {"ack_status": "ACCEPTED", "mismatches": []}
 
 
-def close_or_cancel_dispatch(state: Dict[str, Any], reason: str = "CANCELLED") -> None:
-    """Clear an unclosed or mismatched dispatch after verifying the worker stopped."""
+def close_or_cancel_dispatch(
+    state: Dict[str, Any],
+    reason: str = "CANCELLED",
+    count_against_budget: bool = True,
+) -> None:
+    """Clear an unclosed or mismatched dispatch; charge accepted cancels to Tier-1 stall budget."""
     inflight = state.get("in_flight_dispatch")
     if inflight:
+        started = inflight.get("status") in ("ACCEPTED", "DELIVERED") or (
+            inflight.get("status") == "NEEDS_REVERIFICATION" and inflight.get("ack_id") is not None
+        )
+        if started:
+            did = inflight.get("dispatch_id")
+            if did and did not in state.get("consumed_dispatch_ids", []):
+                state.setdefault("consumed_dispatch_ids", []).append(did)
+            aid = inflight.get("ack_id")
+            if aid and aid not in state.get("consumed_ack_ids", []):
+                state.setdefault("consumed_ack_ids", []).append(aid)
+            if count_against_budget:
+                _get_campaign_counters(state)["rounds_without_tier1_gain"] += 1
         inflight["status"] = reason
     state["in_flight_dispatch"] = None
+
+
+def abort_drift(
+    state: Dict[str, Any],
+    reason: str,
+    cancel_fn: Optional[Callable[[str], bool]] = None,
+) -> Dict[str, Any]:
+    """Interrupt a drifting in-flight dispatch with STOP_USER-grade quarantine and budget charge."""
+    inflight = state.get("in_flight_dispatch")
+    if not inflight or inflight.get("status") not in ACTIVE_DISPATCH_STATUSES:
+        return {
+            "status": "NO_ACTIVE_DISPATCH",
+            "aborted": False,
+            "cancelled_schedules": [],
+            "unclosed_schedules": [],
+            "cancel_errors": {},
+        }
+
+    target_id = inflight.get("target_id")
+    did = inflight.get("dispatch_id")
+    aid = inflight.get("ack_id")
+    inflight["status"] = "ABORTED_DRIFT"
+    inflight["abort_reason"] = reason
+    if did and did not in state.get("consumed_dispatch_ids", []):
+        state.setdefault("consumed_dispatch_ids", []).append(did)
+    if aid and aid not in state.get("consumed_ack_ids", []):
+        state.setdefault("consumed_ack_ids", []).append(aid)
+    state["in_flight_dispatch"] = None
+
+    campaign_counters = _get_campaign_counters(state)
+    campaign_counters["rounds_without_tier1_gain"] += 1
+
+    sched_res = (
+        _cancel_schedules(state, cancel_fn)
+        if cancel_fn is not None
+        else {"cancelled_schedules": [], "unclosed_schedules": [], "cancel_errors": {}}
+    )
+    next_action = evaluate_target_decision(state, target_id) if target_id else "CONTINUE"
+    if target_id and next_action == "STOP_TIER1_STALL":
+        _get_target(state, target_id)["status"] = "PAUSED_TIER1_STALL"
+
+    return {
+        "status": "ABORTED_DRIFT",
+        "aborted": True,
+        "reason": reason,
+        "next_action": next_action,
+        "campaign_counters": dict(campaign_counters),
+        **sched_res,
+    }
 
 
 def record_poll_or_chat(state: Dict[str, Any], note: str) -> Dict[str, Any]:
@@ -453,6 +584,8 @@ def _target_has_full_tier1_pass(
         return False
     if ev.get("integrated_for_release") is not True:
         return False
+    if target["tier1_spec"].get("macro_sanity_spec") is not None and ev.get("macro_sanity_passed") is not True:
+        return False
 
     ev_path = ev.get("artifact_path")
     ev_sha = ev.get("version_sha256")
@@ -489,11 +622,13 @@ def _all_required_targets_ready(
 
 
 def evaluate_target_decision(state: Dict[str, Any], target_id: str) -> str:
-    """Evaluate the 7-level top-down stop and action priority for a target."""
+    """Evaluate the 8-level top-down stop and action priority for a target."""
     if state.get("campaign_status") == "STOPPED_BY_USER":
         return "STOP_USER"
 
     target = _get_target(state, target_id)
+    if target.get("status") == "PAUSED_TIER1_STALL":
+        return "STOP_TIER1_STALL"
     if target.get("status") == "PAUSED_STALL":
         return "STOP_STALL"
     if target.get("status") == "PAUSED_BLOCKED":
@@ -524,7 +659,8 @@ def evaluate_target_decision(state: Dict[str, Any], target_id: str) -> str:
         return "RUN_BUSINESS_CHECK"
 
     # Priority 4: STOP_PLATEAU requires fresh Tier 1 PASS (never NOT_RUN/FAIL/stale),
-    # defined tolerance, within_tolerance, mandatory_all_passed, and plateau tail rounds.
+    # defined tolerance, within_tolerance, mandatory_all_passed, macro sanity (if declared), and plateau tail rounds.
+    macro_required = target["tier1_spec"].get("macro_sanity_spec") is not None
     if (
         evidence.get("result_status") == "PASS"
         and not _is_business_evidence_stale(state, target)
@@ -532,20 +668,25 @@ def evaluate_target_decision(state: Dict[str, Any], target_id: str) -> str:
         and target.get("within_tolerance") is True
         and target.get("mandatory_all_passed") is True
         and target.get("regression_detected") is not True
+        and (not macro_required or evidence.get("macro_sanity_passed") is True)
         and counters["consecutive_no_gain_rounds"] >= limits["plateau_no_gain_rounds"]
     ):
         return "STOP_PLATEAU"
 
-    # Priority 5: Cross-route stall limit is strictly checked BEFORE business check & pivot.
+    # Priority 5: Campaign Tier-1 stagnation cap stops proxy/unverified spinning for human check-in.
+    if _get_campaign_counters(state)["rounds_without_tier1_gain"] >= _get_tier1_stall_limit(state):
+        return "STOP_TIER1_STALL"
+
+    # Priority 6: Cross-route stall limit is strictly checked BEFORE business check & pivot.
     if counters["consecutive_no_gain_rounds"] >= limits["cross_route_no_gain_limit"]:
         return "STOP_STALL"
 
-    # Priority 6: Keep fresh business evidence BEFORE pivoting when stale or NOT_RUN.
+    # Priority 7: Keep fresh business evidence BEFORE pivoting when stale or NOT_RUN.
     # Missing acceptable_tolerance never triggers RUN_BUSINESS_CHECK by itself.
     if _is_business_evidence_stale(state, target):
         return "RUN_BUSINESS_CHECK"
 
-    # Priority 7: Single-route pivot only when Tier 1 evidence is fresh and stall has not fired.
+    # Priority 8: Single-route pivot only when Tier 1 evidence is fresh and stall has not fired.
     if counters["route_fail_rounds"] >= limits["same_route_fail_limit"]:
         return "PIVOT"
 
@@ -641,6 +782,7 @@ def apply_round_verdict(
     integrated_for_release: bool = False,
     goal_met: bool = False,
     update_worker_base: bool = False,
+    tier1_improved: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Apply an independently replayed round verdict bound to a single delivered dispatch."""
     target = _get_target(state, target_id)
@@ -727,7 +869,7 @@ def apply_round_verdict(
     if any(type(flag) is not bool for flag in (
         improved_primary, regression_detected, is_diagnosis_only, mandatory_all_passed,
         within_tolerance, integrated_for_release, goal_met, update_worker_base,
-    )):
+    )) or (tier1_improved is not None and type(tier1_improved) is not bool):
         return _reject("REJECTED_INVALID_FLAGS")
     # Leave the pending delivery intact until an independent result is available.
     if independent_verification is not True or (
@@ -773,7 +915,7 @@ def apply_round_verdict(
             and check_independent
             and check_level is not None
         ):
-            target["last_business_evidence"] = {
+            ev_record: Dict[str, Any] = {
                 "round": round_id,
                 "artifact_path": candidate_path,
                 "version_sha256": candidate_sha256,
@@ -787,6 +929,9 @@ def apply_round_verdict(
                 "independent_verification": True,
                 "integrated_for_release": bool(integrated_for_release),
             }
+            if "macro_sanity_passed" in business_check:
+                ev_record["macro_sanity_passed"] = business_check.get("macro_sanity_passed") is True
+            target["last_business_evidence"] = ev_record
             counters["rounds_since_business_check"] = 0
             business_check_refreshed = True
             if raw_status == "PASS" and check_level == "FULL_ACCEPTANCE":
@@ -796,8 +941,17 @@ def apply_round_verdict(
     else:
         counters["rounds_since_business_check"] += 1
 
+    macro_required = target["tier1_spec"].get("macro_sanity_spec") is not None
+    macro_ok = (not macro_required) or (
+        business_check_refreshed and target["last_business_evidence"].get("macro_sanity_passed") is True
+    )
+    if macro_required and business_check_refreshed and not macro_ok:
+        current_candidate_full_pass = False
+
+    macro_sanity_failed = bool(macro_required and business_check_refreshed and not macro_ok)
     business_check_failed = bool(
-        business_check_refreshed and target["last_business_evidence"].get("result_status") == "FAIL"
+        (business_check_refreshed and target["last_business_evidence"].get("result_status") == "FAIL")
+        or macro_sanity_failed
     )
 
     if external_blocker:
@@ -899,6 +1053,20 @@ def apply_round_verdict(
     else:
         releasable_status = "NOT_RELEASABLE"
 
+    campaign_counters = _get_campaign_counters(state)
+    tier1_gained = bool(
+        business_check_refreshed
+        and target["last_business_evidence"].get("result_status") == "PASS"
+        and not regression_detected
+        and not external_blocker
+        and macro_ok
+        and (tier1_improved is True or (tier1_improved is None and improved_primary))
+    )
+    if tier1_gained:
+        campaign_counters["rounds_without_tier1_gain"] = 0
+    elif not external_blocker:
+        campaign_counters["rounds_without_tier1_gain"] += 1
+
     next_action = evaluate_target_decision(state, target_id)
     if round_result == "UNVERIFIED" and not next_action.startswith("STOP_"):
         next_action = "RUN_BUSINESS_CHECK"
@@ -908,6 +1076,7 @@ def apply_round_verdict(
         "STOP_BLOCKED": "PAUSED_BLOCKED",
         "STOP_GOAL_MET": "COMPLETED",
         "STOP_PLATEAU": "PLATEAU_STOPPED",
+        "STOP_TIER1_STALL": "PAUSED_TIER1_STALL",
         "STOP_STALL": "PAUSED_STALL",
     }
     if next_action in status_map:
@@ -924,21 +1093,15 @@ def apply_round_verdict(
         "next_action": next_action,
         "releasable_status": releasable_status,
         "counters": dict(counters),
+        "campaign_counters": dict(campaign_counters),
     }
 
 
-def request_user_stop(
+def _cancel_schedules(
     state: Dict[str, Any],
     cancel_fn: Optional[Callable[[str], bool]] = None,
 ) -> Dict[str, Any]:
-    """Immediately stop the campaign, verify each schedule cancellation, and summarize state."""
-    state["campaign_status"] = "STOPPED_BY_USER"
-    for target in state.get("targets", []):
-        if target.get("status") == "ACTIVE":
-            target["status"] = "STOPPED_BY_USER"
-    if state.get("in_flight_dispatch"):
-        state["in_flight_dispatch"]["status"] = "CANCELLED_BY_USER"
-
+    """Attempt cancellation of every registered schedule and record individual failures."""
     unclosed_schedules: List[str] = []
     cancelled_schedules: List[str] = []
     cancel_errors: Dict[str, str] = {}
@@ -964,12 +1127,29 @@ def request_user_stop(
             sched["cancel_error"] = err_msg
             cancel_errors[sid] = err_msg or "cancel_failed"
             unclosed_schedules.append(sid)
-
     return {
-        "next_action": "STOP_USER",
         "cancelled_schedules": cancelled_schedules,
         "unclosed_schedules": unclosed_schedules,
         "cancel_errors": cancel_errors,
+    }
+
+
+def request_user_stop(
+    state: Dict[str, Any],
+    cancel_fn: Optional[Callable[[str], bool]] = None,
+) -> Dict[str, Any]:
+    """Immediately stop the campaign, verify each schedule cancellation, and summarize state."""
+    state["campaign_status"] = "STOPPED_BY_USER"
+    for target in state.get("targets", []):
+        if target.get("status") == "ACTIVE":
+            target["status"] = "STOPPED_BY_USER"
+    if state.get("in_flight_dispatch"):
+        state["in_flight_dispatch"]["status"] = "CANCELLED_BY_USER"
+
+    sched_res = _cancel_schedules(state, cancel_fn)
+    return {
+        "next_action": "STOP_USER",
+        **sched_res,
         "handoff": {
             "preserved_wins": state.get("releasable_best") or state.get("frozen_b0"),
             "experimental_state": state.get("experimental_best"),
@@ -979,17 +1159,25 @@ def request_user_stop(
     }
 
 
-def _verify_release_files(state: Dict[str, Any], project_root: Path) -> None:
-    """Refuse to resume a release from missing or changed bytes. Resolve paths from the project root."""
-    release = state.get("releasable_best")
-    if not release or state.get("campaign_status") == "STOPPED_BY_USER":
+def _verify_release_files(
+    state: Dict[str, Any],
+    project_root: Path,
+    allow_template_placeholders: bool = False,
+) -> None:
+    """Refuse to resume from missing or changed input, B0, or release bytes."""
+    if state.get("campaign_status") == "STOPPED_BY_USER":
         return
     frozen = state["frozen_b0"]
-    for role, name, digest in (
+    release = state.get("releasable_best")
+    checks = [
         ("input", frozen["input_path"], frozen["input_sha256"]),
         ("B0", frozen["artifact_path"], frozen["sha256"]),
-        ("release", release["artifact_path"], release["sha256"]),
-    ):
+    ]
+    if release:
+        checks.append(("release", release["artifact_path"], release["sha256"]))
+    for role, name, digest in checks:
+        if allow_template_placeholders and release is None and not _valid_digest(digest):
+            continue
         path = project_root / name
         if not path.is_file() or sha256_file(path) != digest:
             raise ValueError(f"Reverify {role}: missing file or SHA-256 mismatch")
@@ -1122,7 +1310,7 @@ def main() -> int:
         return 0
 
     try:
-        _verify_release_files(data, Path.cwd())
+        _verify_release_files(data, Path.cwd(), allow_template_placeholders=True)
         action = evaluate_target_decision(data, args.target)
     except (ValueError, OSError, KeyError) as exc:
         print(json.dumps({"valid": False, "errors": [str(exc)]}, indent=2))

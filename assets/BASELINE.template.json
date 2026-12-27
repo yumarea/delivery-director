@@ -4,6 +4,7 @@
   "created_at": "<YYYY-MM-DDTHH:MM:SSZ>",
   "active_mode": "A",
   "campaign_status": "ACTIVE",
+  "scope_locked": true,
   "frozen_b0": {
     "version": "<tag-or-commit>",
     "artifact_path": "<path-to-frozen-working-baseline>",
@@ -38,7 +39,8 @@
       "tier1_spec": {
         "sample_scope": "<exact-sample-or-full-scope>",
         "denominator": "<exact-denominator-count-or-unit>",
-        "acceptable_tolerance": null
+        "acceptable_tolerance": null,
+        "macro_sanity_spec": null
       },
       "last_business_evidence": {
         "round": null,
@@ -56,11 +58,15 @@
       }
     }
   ],
+  "campaign_counters": {
+    "rounds_without_tier1_gain": 0
+  },
   "schedules": [],
   "quarantined_deliveries": [],
   "safety_limits": {
     "min_free_disk_gib": 25,
     "max_rounds_without_business_check": 2,
+    "max_rounds_without_tier1_gain": 3,
     "same_route_fail_limit": 2,
     "cross_route_no_gain_limit": 3,
     "plateau_no_gain_rounds": 2
